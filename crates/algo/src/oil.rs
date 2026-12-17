@@ -100,72 +100,8 @@ fn paint<const LIGHTING: bool>(src: &Image, out: Rect, ctx: &Ctx, spec: &OilSpec
     // 5. Only relief lighting needs the neighbouring strokes for its height gradient.
     let r1 = if LIGHTING { out.inflate(1).intersect(&win) } else { out };
     let (rw, rh) = (r1.width() as usize, r1.height() as usize);
-    let len = stroke_len(spec.stylization);
-    let h = (len / 10.0).max(1.0);
-    let steps = (len / h).ceil() as i32;
-    let mut col = vec![0.0f32; rw * rh * n];
-    let mut bristle = if LIGHTING { vec![0.0f32; rw * rh] } else { Vec::new() };
-    let sample = |x: f32, y: f32, acc: &mut [f32], k: f32| {
-        let x = x.clamp(0.0, (ww - 1) as f32);
-        let y = y.clamp(0.0, (wh - 1) as f32);
-        let (x0, y0) = (x as usize, y as usize);
-        let (x1, y1) = ((x0 + 1).min(ww - 1), (y0 + 1).min(wh - 1));
-        let (ax, ay) = (x - x0 as f32, y - y0 as f32);
-        let w00 = (1.0 - ax) * (1.0 - ay) * k;
-        let w10 = ax * (1.0 - ay) * k;
-        let w01 = (1.0 - ax) * ay * k;
-        let w11 = ax * ay * k;
-        let (i00, i10, i01, i11) = ((y0 * ww + x0) * n, (y0 * ww + x1) * n, (y1 * ww + x0) * n, (y1 * ww + x1) * n);
-        for c in 0..acc.len() {
-            acc[c] += p[i00 + c] * w00 + p[i10 + c] * w10 + p[i01 + c] * w01 + p[i11 + c] * w11;
-        }
-    };
-    let mut acc = [0.0f32; MAXC];
-    for ry in 0..rh {
-        for rx in 0..rw {
-            let (dx, dy) = ((r1.x0 - win.x0) as f32 + rx as f32, (r1.y0 - win.y0) as f32 + ry as f32);
-            acc[..n].fill(0.0);
-            let mut wsum = 0.0;
-            let mut nsum = 0.0;
-            sample(dx, dy, &mut acc[..n], 1.0);
-            wsum += 1.0;
-            if LIGHTING {
-                nsum += hash01(win.x0 + dx as i32, win.y0 + dy as i32, 71, 0);
-            }
-            for dir in [1.0f32, -1.0] {
-                let (mut qx, mut qy) = (dx, dy);
-                let (mut px, mut py) = (0.0f32, 0.0f32);
-                for k in 1..=steps {
-                    let ti = round_index(qy, wh) * ww + round_index(qx, ww);
-                    let (mut tx, mut ty) = tangent[ti];
-                    if k == 1 {
-                        tx *= dir;
-                        ty *= dir;
-                    } else if tx * px + ty * py < 0.0 {
-                        tx = -tx;
-                        ty = -ty;
-                    }
-                    px = tx;
-                    py = ty;
-                    qx += tx * h;
-                    qy += ty * h;
-                    let wk = 1.0 - k as f32 / (steps + 1) as f32;
-                    sample(qx, qy, &mut acc[..n], wk);
-                    wsum += wk;
-                    if LIGHTING {
-                        nsum += wk * hash01(win.x0 + round_i32(qx), win.y0 + round_i32(qy), 71, 0);
-                    }
-                }
-            }
-            let o = (ry * rw + rx) * n;
-            for c in 0..n {
-                col[o + c] = acc[c] / wsum;
-            }
-            if LIGHTING {
-                bristle[ry * rw + rx] = nsum / wsum - 0.5;
-            }
-        }
-    }
+    let field = Field { p: &p, tangent: &tangent, ww, wh, n };
+    let (col, bristle) = lic::<LIGHTING>(&field, win, r1, stroke_len(spec.stylization));
     // 6. Relief lighting.
     let (ls, lc) = spec.angle.to_radians().sin_cos();
     let elev = 45f32.to_radians();
@@ -219,38 +155,129 @@ fn paint<const LIGHTING: bool>(src: &Image, out: Rect, ctx: &Ctx, spec: &OilSpec
     res
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{round_i32, round_index};
+/// The window a tile's strokes are walked and sampled in.
+#[derive(Clone, Copy)]
+struct Field<'a> {
+    /// Premultiplied, pre-smoothed colour, `n` channels per pixel.
+    p: &'a [f32],
+    /// Unit stroke direction per pixel.
+    tangent: &'a [(f32, f32)],
+    ww: usize,
+    wh: usize,
+    n: usize,
+}
 
-    /// The LIC looks up tangents and bristle noise by rounded sample position; the replacements
-    /// for `f32::round` must agree with it over every position a tile can produce, and agree with
-    /// `f32::clamp` at the ends, including non-finite input.
-    #[test]
-    fn rounding_matches_the_standard_library() {
-        let mut v = -40.0f32;
-        while v <= 2100.0 {
-            assert_eq!(round_i32(v), v.round() as i32, "round_i32({v})");
-            for n in [1usize, 2, 33, 256, 2048] {
-                let want = (v.round().clamp(0.0, (n - 1) as f32)) as usize;
-                assert_eq!(round_index(v, n), want, "round_index({v}, {n})");
-            }
-            v += 0.25;
-        }
-        // The binade crossings where an `f32` sum `v + 0.5` rounds up (0.5 - 2^-25), the ties, and
-        // the largest non-integer `f32`.
-        let below_half = f32::from_bits(0x3eff_ffff);
-        for v in [below_half, -below_half, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 8_388_607.5, -8_388_607.5, 8_388_608.0, 3.0e9, -3.0e9] {
-            assert_eq!(round_i32(v), v.round() as i32, "round_i32({v:e})");
-            for n in [1usize, 2, 33] {
-                let want = (v.round().clamp(0.0, (n - 1) as f32)) as usize;
-                assert_eq!(round_index(v, n), want, "round_index({v:e}, {n})");
-            }
-        }
-        assert_eq!(round_i32(f32::NAN), f32::NAN.round() as i32);
-        for n in [1usize, 8] {
-            assert_eq!(round_index(f32::NEG_INFINITY, n), (f32::NEG_INFINITY.clamp(0.0, (n - 1) as f32)) as usize);
-            assert_eq!(round_index(f32::INFINITY, n), ((n - 1) as f32) as usize);
-        }
+/// Adds `k` times the bilinear sample of `f.p` at `(x, y)` (clamped into the window) to `acc`.
+#[inline(always)]
+fn sample(f: &Field, x: f32, y: f32, acc: &mut [f32], k: f32) {
+    let (p, ww, wh, n) = (f.p, f.ww, f.wh, f.n);
+    let x = x.clamp(0.0, (ww - 1) as f32);
+    let y = y.clamp(0.0, (wh - 1) as f32);
+    let (x0, y0) = (x as usize, y as usize);
+    let (x1, y1) = ((x0 + 1).min(ww - 1), (y0 + 1).min(wh - 1));
+    let (ax, ay) = (x - x0 as f32, y - y0 as f32);
+    let w00 = (1.0 - ax) * (1.0 - ay) * k;
+    let w10 = ax * (1.0 - ay) * k;
+    let w01 = (1.0 - ax) * ay * k;
+    let w11 = ax * ay * k;
+    let (i00, i10, i01, i11) = ((y0 * ww + x0) * n, (y0 * ww + x1) * n, (y1 * ww + x0) * n, (y1 * ww + x1) * n);
+    for c in 0..acc.len() {
+        acc[c] += p[i00 + c] * w00 + p[i10 + c] * w10 + p[i01 + c] * w01 + p[i11 + c] * w11;
     }
 }
+
+/// Output pixels whose strokes are walked together.
+const BATCH: usize = 4;
+
+/// Line integral convolution over `r1`: the stroke-averaged colour (`n` channels per pixel) and,
+/// with `LIGHTING`, the stroke-averaged bristle noise minus 0.5.
+///
+/// Each step of a stroke walk looks up the tangent at the position the previous step reached, so
+/// one walk is a chain of dependent loads. The walks of [`BATCH`] neighbouring pixels in both
+/// directions are independent, so they are stepped together and their positions stored; each
+/// pixel then takes its samples from the stored positions in the order a single walk would, with
+/// the same operations on its own sums, so the result is bit-identical to walking one pixel at a
+/// time.
+fn lic<const LIGHTING: bool>(f: &Field, win: Rect, r1: Rect, len: f32) -> (Vec<f32>, Vec<f32>) {
+    let (ww, wh, n, tangent) = (f.ww, f.wh, f.n, f.tangent);
+    let (rw, rh) = (r1.width() as usize, r1.height() as usize);
+    let h = (len / 10.0).max(1.0);
+    let steps = (len / h).ceil() as i32;
+    let ns = steps.max(0) as usize;
+    let mut col = vec![0.0f32; rw * rh * n];
+    let mut bristle = if LIGHTING { vec![0.0f32; rw * rh] } else { Vec::new() };
+    // Step weights, by the same expression the per-step loop used.
+    let wks: Vec<f32> = (1..=steps).map(|k| 1.0 - k as f32 / (steps + 1) as f32).collect();
+    // Positions reached by each walk of the batch: walk `j` (pixel `j / 2`, direction `+1` for even
+    // `j`, `-1` for odd) at step `k` is `pos[j * ns + k - 1]`.
+    let mut pos = vec![(0.0f32, 0.0f32); 2 * BATCH * ns];
+    let mut acc = [0.0f32; MAXC];
+    for ry in 0..rh {
+        let mut rx0 = 0;
+        while rx0 < rw {
+            let b = BATCH.min(rw - rx0);
+            // Walk: per walk, the current position and the previous step's direction.
+            let mut q = [(0.0f32, 0.0f32); 2 * BATCH];
+            let mut prev = [(0.0f32, 0.0f32); 2 * BATCH];
+            for (j, qj) in q[..2 * b].iter_mut().enumerate() {
+                let rx = rx0 + j / 2;
+                *qj = ((r1.x0 - win.x0) as f32 + rx as f32, (r1.y0 - win.y0) as f32 + ry as f32);
+            }
+            for k in 1..=steps {
+                for (j, (qj, pj)) in q[..2 * b].iter_mut().zip(prev[..2 * b].iter_mut()).enumerate() {
+                    let dir = if j % 2 == 0 { 1.0f32 } else { -1.0 };
+                    let (mut qx, mut qy) = *qj;
+                    let (px, py) = *pj;
+                    let ti = round_index(qy, wh) * ww + round_index(qx, ww);
+                    let (mut tx, mut ty) = tangent[ti];
+                    if k == 1 {
+                        tx *= dir;
+                        ty *= dir;
+                    } else if tx * px + ty * py < 0.0 {
+                        tx = -tx;
+                        ty = -ty;
+                    }
+                    *pj = (tx, ty);
+                    qx += tx * h;
+                    qy += ty * h;
+                    *qj = (qx, qy);
+                    pos[j * ns + k as usize - 1] = (qx, qy);
+                }
+            }
+            // Gather, per pixel in the single-walk order: centre, then direction +1, then -1.
+            for i in 0..b {
+                let rx = rx0 + i;
+                let (dx, dy) = ((r1.x0 - win.x0) as f32 + rx as f32, (r1.y0 - win.y0) as f32 + ry as f32);
+                acc[..n].fill(0.0);
+                let mut wsum = 0.0;
+                let mut nsum = 0.0;
+                sample(f, dx, dy, &mut acc[..n], 1.0);
+                wsum += 1.0;
+                if LIGHTING {
+                    nsum += hash01(win.x0 + dx as i32, win.y0 + dy as i32, 71, 0);
+                }
+                for j in [2 * i, 2 * i + 1] {
+                    for (&(qx, qy), &wk) in pos[j * ns..(j + 1) * ns].iter().zip(&wks) {
+                        sample(f, qx, qy, &mut acc[..n], wk);
+                        wsum += wk;
+                        if LIGHTING {
+                            nsum += wk * hash01(win.x0 + round_i32(qx), win.y0 + round_i32(qy), 71, 0);
+                        }
+                    }
+                }
+                let o = (ry * rw + rx) * n;
+                for c in 0..n {
+                    col[o + c] = acc[c] / wsum;
+                }
+                if LIGHTING {
+                    bristle[ry * rw + rx] = nsum / wsum - 0.5;
+                }
+            }
+            rx0 += b;
+        }
+    }
+    (col, bristle)
+}
+
+#[cfg(test)]
+mod tests;

@@ -113,3 +113,48 @@ for the fixtures in the table, write `v.to_bits().to_le_bytes()` in order and `c
 - The oil tests pass: `oil_paint_smooths_along_strokes` and the new
   `rounding_matches_the_standard_library`, which compares `round_i32` and `round_index` with
   `f32::round` and the clamped cast on a 0.25 grid from -40 to 2100 plus NaN and ±∞.
+
+## Walking several strokes at once
+
+2026-12-17. A second change, to the same LIC, that leaves every output bit as it was.
+
+Each step of a stroke walk looks up the tangent at the position the previous step reached, so a
+walk of 2 × 10 steps is a chain of dependent loads, and every bilinear sample and bristle hash
+waited on it. One pixel's work is too long for the core to start the next pixel's chain early,
+so the filter was bound by that latency rather than by the arithmetic.
+
+`lic()` in `crates/algo/src/oil.rs` now works on batches of 4 neighbouring output pixels in a
+row (fewer at the end of a row). It first steps all 8 walks of the batch (4 pixels × 2
+directions) together, so 8 independent chains overlap, and stores each position reached in a
+per-tile scratch of `2 × 4 × steps` positions. It then takes each pixel's samples from the
+stored positions in the order a single walk did (centre, then direction +1, then −1), with the
+same `f32` expressions on the pixel's own sums. The step weights `1 - k / (steps + 1)` are
+computed once per tile by the same expression instead of once per step. The design follows
+Bobderto's prototype described on #211 (2026-12-02), which collected the colour samples along
+its strokes and matched the output hash.
+
+Output equivalence: the old per-pixel loop is kept verbatim in `crates/algo/src/oil/tests.rs`,
+and `stroke_walk_matches_the_reference` compares the `to_bits()` of every colour and bristle
+sample against it, for windows from 1×1 to 37×19 at non-zero origins, 1 to 5 channels,
+stylization 0.1 to 10, lighting on and off, NaN in the tangent field, NaN and out-of-range colour samples,
+and row widths that leave a partial batch. The `bench_filters2` hash for Oil Paint is
+`a24418295e253bed` before and after, in every run below.
+
+Apple M4 Pro (12 cores), 64 GB, macOS 27.0, `cargo xtask perf --bench bench_filters2` (row P64,
+median of 3 repetitions per run), one warm-up run first, no VMs or builds running (1-minute load
+3.8 to 5.8 on 12 cores). Base `2d6fc4fe75` and this change in two worktrees, runs alternating
+before, after, before, after:
+
+| 24 MP Oil Paint | p50 (ms) | p95 (ms) |
+|---|---:|---:|
+| before, run 1 | 945 | 958 |
+| after, run 1 | 718 | 732 |
+| before, run 2 | 938 | 940 |
+| after, run 2 | 744 | 772 |
+| after, extra run | 715 | 726 |
+
+That is 942 ms to 718 ms on the median of the p50s, 1.31x (24% less time), comfortably inside
+the 1000 ms p95 budget of P64.
+
+Peak memory is unchanged apart from the scratch (under 1 KB per worker thread). A constant
+channel count for the gather (`paint::<LIGHTING, N>`) is a possible follow-up.
